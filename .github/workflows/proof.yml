@@ -1,0 +1,190 @@
+# TEMPLATE (nd-control #23): the public single pull request proof's sandbox workflow. It goes, as
+# `.github/workflows/proof.yml`, into a PUBLIC sandbox repository that holds nothing else. No such repository exists
+# yet; creating it is a person's job (README, "Public single pull request proof"). This file holds no credentials.
+#
+# One `workflow_dispatch` per proof, sent by nd-control with a fine-grained token that may only start this workflow
+# (PROOF_SANDBOX_TOKEN, a Worker secret, never stored here). Each run gets a fresh GitHub-hosted VM, deleted when the
+# job ends; public repositories' Actions minutes are free.
+#
+# The repository's settings it needs (Settings > Secrets and variables > Actions > Variables, not secrets):
+#   ND_CONTROL_ORIGIN   the nd-control address, e.g. https://control.example (the callback goes only there)
+#   ND_REF              the neural-divergent release tag to run, e.g. v0.54.0 (0.54.0 or later: it needs prove --run-tests-as)
+# and: Actions > General > "Fork pull request workflows" off, and no repository secrets at all.
+#
+# What this sandbox does and does not enforce:
+#   - No credentials reach the pull request's code: it runs only inside `docker run` with an empty environment, no
+#     Docker socket and no GITHUB_TOKEN. The "no secrets" step proves the container's environment is empty.
+#   - Network: during the install the container has the runner's full network. GitHub Actions cannot restrict it to the
+#     package registries, so "registry only" is NOT enforced here; nothing secret is reachable from it, which is what the
+#     limit was for. During the tests the container has no network at all (`--network none`).
+#   - CPU, memory and processes: `--cpus`, `--memory`, `--pids-limit` on each container. Time: the job's
+#     timeout-minutes and prove's own --time-limit. Disk: bounded only by the runner's own disk (about 14 GB);
+#     Docker's per-container disk quota needs a filesystem GitHub's runners do not have.
+#   - Caps (per visitor a day, and a daily total) are enforced by nd-control before it dispatches, not here.
+#   - No AI model: `agentctl prove --pr` runs without --suggest, and no model key exists in this repository.
+#   - The result (nd-control #34): the pull request's code runs as its own unprivileged user (TEST_USER), never as
+#     the user the engine runs as. The install runs as that user; the tests are started by the engine with
+#     `prove --run-tests-as`, so they cannot write to the engine's output, signal it, or change its files. The card is
+#     read from the container's standard output, kept outside every mount; the engine and pr.json are mounted
+#     read-only. A run that was killed, timed out, printed anything besides one JSON document, whose exit code does
+#     not match its verdict, or that does not say its tests ran as TEST_USER, is reported as "could not tell".
+#   - The checkout's .git after the install: the install step runs the pull request's code with the checkout writable,
+#     so it could plant a git hook or config that the engine's own git would then run. Before the engine starts, the
+#     checkout's .git is replaced by the copy taken before the install, owned by root.
+#   - Languages: JavaScript and TypeScript projects installed with npm. Nothing else is installed here.
+#     NOT enforced, and it cannot be here: the pull request's tests, its test runner and everything its install step
+#     put in node_modules are the pull request's own code, and they produce the pass and fail the verdict is made
+#     from. A pull request written to mislead the check can make it say "catches the bug". The card says what an
+#     honest pull request's tests do; it is not a review of the pull request, and the result page says so.
+#
+# Reporting back: the job asks GitHub for an OIDC token (audience: ND_CONTROL_ORIGIN) and posts each step and the
+# result to ND_CONTROL_ORIGIN/v1/proof/runs/<run_id>/events. nd-control checks GitHub's signature, that the token came
+# from this repository's proof.yml on main, and binds the proof to the first run that reports for it. The token is
+# requested only in steps that run no code from the pull request.
+name: proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: { description: nd-control proof id, required: true, type: string }
+      repo: { description: owner/name of a public repository, required: true, type: string }
+      pr: { description: pull request number, required: true, type: string }
+
+permissions: {}
+
+concurrency:
+  group: proof-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write   # only to sign the callbacks; no other scope, and contents are read anonymously
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      REPO: ${{ inputs.repo }}
+      PR: ${{ inputs.pr }}
+      ORIGIN: ${{ vars.ND_CONTROL_ORIGIN }}
+      ND_REF: ${{ vars.ND_REF }}
+      IMAGE: node:22-bookworm
+      TEST_USER: "10001:10001"   # the pull request's code runs as this user: install and tests. Nothing else uses it.
+    steps:
+      - name: Check the inputs
+        run: |
+          [[ "$RUN_ID" =~ ^[A-Za-z0-9_-]{22}$ ]] || { echo "bad run id"; exit 1; }
+          [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "bad repository"; exit 1; }
+          [[ "$PR" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "bad pull request"; exit 1; }
+          [[ "$ORIGIN" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "ND_CONTROL_ORIGIN is not set"; exit 1; }
+          [[ "$ND_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ND_REF is not a release tag"; exit 1; }
+          cat > "$RUNNER_TEMP/post.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # post.sh '<json event>': sign with a GitHub OIDC token and send to nd-control. Never fails the job.
+          tok=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$ORIGIN" | jq -r .value) || exit 0
+          curl -fsS -X POST -H "Authorization: Bearer $tok" -H 'content-type: application/json' \
+            --data "$1" "$ORIGIN/v1/proof/runs/$RUN_ID/events" >/dev/null || true
+          EOF
+          chmod +x "$RUNNER_TEMP/post.sh"
+          echo "now() { date -u +%Y-%m-%dT%H:%M:%SZ; }" > "$RUNNER_TEMP/now.sh"
+
+      - name: Sandbox started
+        run: |
+          . "$RUNNER_TEMP/now.sh"
+          "$RUNNER_TEMP/post.sh" "{\"type\":\"step\",\"step\":\"sandbox\",\"state\":\"done\",\"at\":\"$(now)\"}"
+
+      - name: Fetch the pull request and the engine (anonymous, read only)
+        run: |
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+          cd "$RUNNER_TEMP/work"
+          curl -fsS "https://api.github.com/repos/$REPO/pulls/$PR" > pr.json
+          [ "$(jq -r .base.repo.private pr.json)" = "false" ] || { echo "not a public repository"; exit 1; }
+          git clone --quiet --filter=blob:none "https://github.com/$REPO" repo
+          git -C repo fetch --quiet origin "pull/$PR/head:nd-proof-head"
+          git -C repo checkout --quiet nd-proof-head
+          git clone --quiet --depth 1 --branch "$ND_REF" https://github.com/Aditya-qa-cons/neural-divergent nd
+          # The .git as cloned, before any code from the pull request runs: the engine uses this copy (see the Prove step).
+          cp -a repo/.git "$RUNNER_TEMP/pristine.git"
+          # The checkout belongs to the user the pull request's code runs as; the engine and pr.json do not.
+          sudo chown -R "$TEST_USER" repo
+          docker pull --quiet "$IMAGE"
+
+      - name: No secrets inside the sandbox
+        run: |
+          # The same container settings as below. A run that looks for a secret must find none.
+          found=$(docker run --rm --network none --env-file /dev/null "$IMAGE" sh -c 'env | grep -E -i "token|secret|key|password|credential" | cut -d= -f1' || true)
+          [ -z "$found" ] || { echo "the sandbox environment carries: $found"; exit 1; }
+
+      - name: Install dependencies (network on; registry-only is not enforceable here)
+        run: |
+          . "$RUNNER_TEMP/now.sh"
+          "$RUNNER_TEMP/post.sh" "{\"type\":\"step\",\"step\":\"install\",\"state\":\"running\",\"at\":\"$(now)\"}"
+          set +e
+          timeout 600 docker run --rm --network bridge --cpus 2 --memory 6g --pids-limit 1024 --env-file /dev/null \
+            --user "$TEST_USER" --security-opt no-new-privileges --cap-drop ALL \
+            -e HOME=/tmp -e CI=true -v "$RUNNER_TEMP/work/repo:/work/repo" -w /work/repo "$IMAGE" sh -c '
+              if [ -f package-lock.json ]; then npm ci --no-audit --no-fund;
+              elif [ -f package.json ]; then npm install --no-audit --no-fund; fi'
+          code=$?
+          state=done; [ $code -eq 0 ] || state=failed
+          # The install ran the pull request's code with the checkout writable. Put back the .git taken before it, owned
+          # by root, so no hook or config it planted is run by the engine's git, and the tests cannot change it either.
+          sudo rm -rf "$RUNNER_TEMP/work/repo/.git"
+          sudo cp -a "$RUNNER_TEMP/pristine.git" "$RUNNER_TEMP/work/repo/.git"
+          sudo chown -R 0:0 "$RUNNER_TEMP/work/repo/.git"
+          "$RUNNER_TEMP/post.sh" "{\"type\":\"step\",\"step\":\"install\",\"state\":\"$state\",\"at\":\"$(now)\"}"
+
+      - name: Prove (no network, no model)
+        run: |
+          . "$RUNNER_TEMP/now.sh"
+          "$RUNNER_TEMP/post.sh" "{\"type\":\"step\",\"step\":\"head\",\"state\":\"running\",\"at\":\"$(now)\"}"
+          set +e
+          # --pr-json (ND #449): prove reads the pull request from this file instead of calling GitHub, because the sandbox
+          # holds no GitHub credential. Only the repository is writable in the container: the engine and pr.json are
+          # read-only, and the result is the container's standard output, written to a file outside every mount.
+          # The engine runs as the container's root and starts the tests as TEST_USER (--run-tests-as, ND 0.54.0): it
+          # refuses to run them any other way.
+          timeout 1200 docker run --rm --network none --cpus 2 --memory 6g --pids-limit 1024 --env-file /dev/null \
+            --security-opt no-new-privileges \
+            -e HOME=/root -e CI=true -v "$RUNNER_TEMP/work/repo:/work/repo" -v "$RUNNER_TEMP/work/nd:/work/nd:ro" \
+            -v "$RUNNER_TEMP/work/pr.json:/work/pr.json:ro" -w /work/repo "$IMAGE" sh -c \
+            'git config --global --add safe.directory "*" &&
+             node /work/nd/bin/agentctl.mjs prove --pr "https://github.com/'"$REPO"'/pull/'"$PR"'" --pr-json /work/pr.json \
+               --allow-fork --json --run-tests-as '"$TEST_USER"' --time-limit 15' > "$RUNNER_TEMP/out/prove.json" 2> "$RUNNER_TEMP/out/prove.log"
+          echo "$?" > "$RUNNER_TEMP/out/exit"
+          tail -c 20000 "$RUNNER_TEMP/out/prove.log" || true
+          "$RUNNER_TEMP/post.sh" "{\"type\":\"step\",\"step\":\"head\",\"state\":\"done\",\"at\":\"$(now)\"}"
+          "$RUNNER_TEMP/post.sh" "{\"type\":\"step\",\"step\":\"reverted\",\"state\":\"done\",\"at\":\"$(now)\"}"
+
+      - name: The result card
+        if: always()
+        run: |
+          # Shapes the card from prove's standard output and exit code. Both come out of a container that ran the pull
+          # request's code, so every field is capped and the two must agree: prove exits 0 only for "catches the bug",
+          # 2 for "nothing to prove", 3 for "could not tell" and 1 for the rest (ND prove-pr.mjs PROVE_PR_EXIT). Anything
+          # else (killed, timed out, no output, more than one JSON document) is "could not tell". So is a result that does
+          # not say its tests ran as TEST_USER: the engine writes that field only when it really started them that way.
+          node -e '
+            const fs = require("fs");
+            const cap = (s, n) => String(s ?? "").slice(0, n);
+            const names = (a) => (Array.isArray(a) ? a : []).slice(0, 20).map((x) => cap(typeof x === "string" ? x : x && x.path, 300));
+            const run = (o) => (o && Number.isInteger(o.total) ? { total: o.total, failed: names(o.failed) } : null);
+            const KEYS = { "catches the bug": "catches", "does not catch it": "misses", "fails as submitted": "failsAsSubmitted",
+              "nothing to prove": "nothing", "catches only by a load failure": "loadOnly", "could not tell": "couldNotTell" };
+            const EXIT = { catches: 0, misses: 1, failsAsSubmitted: 1, nothing: 2, loadOnly: 1, couldNotTell: 3 };
+            let r = null;
+            let exit = NaN;
+            try { exit = Number(fs.readFileSync(process.argv[3], "utf8").trim()); } catch {}
+            try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+            const key = r && typeof r === "object" && !Array.isArray(r) ? KEYS[r.verdict] : undefined;
+            const ranAs = r && typeof r === "object" && !Array.isArray(r) ? r.tests_ran_as : undefined;
+            const out = key && EXIT[key] === exit && ranAs === process.argv[4]
+              ? { verdict: key, why: cap(r.why, 500), head_sha: /^[0-9a-f]{7,64}$/.test(r.head) ? r.head : null,
+                  runner: r.runner ? cap(r.runner, 40) : null, tests: names(r.tests), at_head: run(r.headRun), reverted: run(r.revertedRun),
+                  reverted_files: names(r.reverted), still_passing: names(r.stillPassed) }
+              : { verdict: "couldNotTell", why: "the sandbox did not produce a result (it stopped, ran out of time, or the pull request could not be read)" };
+            const ev = { type: "result", at: new Date().toISOString(), result: out };
+            fs.writeFileSync(process.argv[2], JSON.stringify(ev));
+          ' "$RUNNER_TEMP/out/prove.json" "$RUNNER_TEMP/event.json" "$RUNNER_TEMP/out/exit" "$TEST_USER"
+          "$RUNNER_TEMP/post.sh" "$(cat "$RUNNER_TEMP/event.json")"
